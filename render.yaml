@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: azure-chk
+    runtime: python
+    plan: free
+    buildCommand: "pip install -r requirements.txt && python -m py_compile azure_suite.py"
+    startCommand: "python azure_suite.py --no-browser"
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.6
