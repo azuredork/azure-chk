@@ -62,7 +62,7 @@ DEAD_REASONS = {
     "FRAUD_SUSPECTED", "BLOCKED_CARD", "CLOSED_CARD",
 }
 
-REASON_RE = re.compile(r"\[([A-Za-z][A-Za-z0-9_]*)")
+REASON_RE = re.compile(r"\[([A-Za-z][A-Za-z0-9_]*)\[?".replace("[?", "[?") if False else re.compile(r"\[([A-Za-z][A-Za-z0-9_]*)"))
 
 BAD_BODY = ("just a moment", "attention required", "cf-browser-verification",
             "cf_chl_opt", "enable javascript and cookies",
@@ -105,7 +105,7 @@ CHK_RUN = {"q": None, "gen": 0}
 CHK_CTL = {"target": START_T, "retries": RETRIES}
 CHK_STATE = {
     "running": False, "total": 0, "done": 0, "alive": 0, "conns": START_T, "rate": 0.0,
-    "retries": 0, "t0": 0.0, "tls": "",
+    "retries": 0, "t0": 0.0, "final_el": 0.0, "tls": "",
     "stats": {"cvv": 0, "ccn": 0, "3ds": 0, "exist": 0, "dead": 0, "err": 0},
     "results": {"cvv": [], "ccn": [], "3ds": [], "exist": [], "dead": [], "err": []},
     "audit": [],
@@ -188,7 +188,9 @@ def brand(txt):
 
 def elapsed():
     t0 = CHK_STATE["t0"]
-    return round(time.time() - t0, 1) if t0 else 0.0
+    if t0:
+        return round(time.time() - t0, 1)
+    return round(CHK_STATE.get("final_el", 0.0), 1)
 
 def transport():
     return "curl_cffi" if HAS_CFFI else "http.client"
@@ -567,11 +569,14 @@ def chk_watcher(q, gen, total):
     with CHK_LOCK:
         if gen != CHK_JOB["gen"]:
             return
+        el = elapsed()
+        CHK_STATE["final_el"] = el
         CHK_STATE["running"] = False
-        CHK_STATE["rate"] = 0.0
+        CHK_STATE["rate"] = round(CHK_STATE["done"] / el, 1) if el > 0.5 else 0.0
         CHK_STATE["t0"] = 0.0
         snap = {"done": CHK_STATE["done"], "total": CHK_STATE["total"],
-                "stats": dict(CHK_STATE["stats"])}
+                "stats": dict(CHK_STATE["stats"]), "rate": CHK_STATE["rate"],
+                "el": el}
     broadcast("chk", {"type": "done", **snap})
 
 def chk_run_job(cards, workers):
@@ -594,7 +599,8 @@ def chk_run_job(cards, workers):
         CHK_RUN["gen"] = gen
         for t in EPHEMERAL:
             CHK_STATE["results"][t] = []
-        CHK_STATE.update(running=True, total=len(cards), done=0, alive=0, rate=0.0, retries=0)
+        CHK_STATE.update(running=True, total=len(cards), done=0, alive=0, rate=0.0,
+                         retries=0, final_el=0.0)
         CHK_STATE["t0"] = time.time()
         CHK_STATE["stats"] = {t: len(CHK_STATE["results"].get(t, [])) for t in CHK_TAGS}
         CHK_STATE["audit"] = []
@@ -632,11 +638,14 @@ def chk_stop():
     CHK_STOP.set()
     with CHK_LOCK:
         CHK_JOB["gen"] += 1
+        el = elapsed()
+        CHK_STATE["final_el"] = el
         CHK_STATE["running"] = False
-        CHK_STATE["rate"] = 0.0
+        CHK_STATE["rate"] = round(CHK_STATE["done"] / el, 1) if el > 0.5 else 0.0
         CHK_STATE["t0"] = 0.0
         snap = {"done": CHK_STATE["done"], "total": CHK_STATE["total"],
-                "stats": dict(CHK_STATE["stats"])}
+                "stats": dict(CHK_STATE["stats"]), "rate": CHK_STATE["rate"],
+                "el": el}
     if was:
         broadcast("chk", {"type": "done", **snap})
 
@@ -664,7 +673,7 @@ def chk_wipe():
             CHK_STATE["results"][t] = []
             CHK_STATE["stats"][t] = 0
         CHK_STATE["audit"] = []
-        CHK_STATE.update(done=0, total=0, alive=0, rate=0.0)
+        CHK_STATE.update(done=0, total=0, alive=0, rate=0.0, final_el=0.0)
     for t in CHK_TAGS:
         remove_file(t)
     broadcast("chk", {"type": "wipe"})
@@ -865,8 +874,7 @@ def gen_wipe():
         GEN_STATE["total"] = 0
     GEN_SEEN.clear()
     remove_file("gen")
-
-# ================================================================ PAGINA
+    # ================================================================ PAGINA
 PAGE = r"""<!doctype html>
 <html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
@@ -1176,7 +1184,7 @@ const GSEEN=new Set();
 const KEEP=20000,DOM=300;
 let tab="cvv",es=null,pwT=null,back=1000,wl=null,esT=null,rtT=null,cntT=null;
 let yf="2",busyInput=false;
-let t0=0,elT=null;
+let t0=0,elT=null,elFreeze="";
 
 const p2=n=>String(n).padStart(2,"0");
 function elFmt(ms){
@@ -1185,15 +1193,26 @@ function elFmt(ms){
  return h?p2(h)+":"+p2(m)+":"+p2(ss):p2(m)+":"+p2(ss);
 }
 function elDraw(){
+ if(elFreeze){$("elv").textContent=elFreeze;$("el").className="el";return;}
  $("elv").textContent=t0?elFmt(Date.now()-t0):"00:00";
  $("el").className=t0?"el":"el off";
 }
 function elStart(){
- clearInterval(elT);t0=Date.now();elDraw();
+ elFreeze="";clearInterval(elT);t0=Date.now();elDraw();
  elT=setInterval(elDraw,250);
 }
 function elStop(){
- clearInterval(elT);elT=null;t0=0;elDraw();
+ clearInterval(elT);elT=null;elFreeze="";t0=0;elDraw();
+}
+function elFreezeNow(){
+ if(!t0&&!elT)return;
+ clearInterval(elT);elT=null;
+ if(t0)elFreeze=elFmt(Date.now()-t0);
+ t0=0;elDraw();
+}
+function elHold(sec){
+ clearInterval(elT);elT=null;t0=0;
+ elFreeze=elFmt((sec||0)*1000);elDraw();
 }
 
 async function wake(){try{if("wakeLock" in navigator)wl=await navigator.wakeLock.request("screen");}catch(e){}}
@@ -1298,9 +1317,9 @@ async function resync(){
   if(d.tls)$("s-tls").textContent=d.tls;
   if(d.running){
    chkStatus("run","Testando");$("go").disabled=true;$("stop").disabled=false;
-   if(!t0){t0=Date.now()-(d.el||0)*1000;clearInterval(elT);elT=setInterval(elDraw,250);elDraw();}
+   elFreeze="";t0=Date.now()-(d.el||0)*1000;clearInterval(elT);elT=setInterval(elDraw,250);elDraw();
   }
-  else if(d.done>0){elStop();chkStatus("stp","Finalizado");$("go").disabled=false;$("stop").disabled=true;}
+  else if(d.done>0){elHold(d.el);chkStatus("stp","Finalizado");$("go").disabled=false;$("stop").disabled=true;}
   else{elStop();chkStatus("wait","Aguardando");$("go").disabled=false;$("stop").disabled=true;}
  }catch(e){}
 }
@@ -1323,7 +1342,7 @@ function chkEvent(d){
   if($("stop").disabled===false)chkStatus("run","Testando");
   draw();}
  else if(d.type==="done"){Object.assign(S,d.stats);S.done=d.done;draw();
-  $("s-rate").textContent="0";elStop();
+  if(d.rate!=null)$("s-rate").textContent=d.rate;elFreezeNow();
   chkStatus(d.total?"stp":"wait",d.total?"Finalizado":"Aguardando");
   $("go").disabled=false;$("stop").disabled=true;}
 }
@@ -1414,7 +1433,8 @@ $("paste").onclick=async()=>{
 function genStatus(c,t){$("g-st").className="status "+c;$("g-st").textContent=t;}
 function genPintar(done,total){
  $("g-done").textContent=done;$("g-total").textContent=total;
- $("g-pg").style.width=total?Math.min(100,done/total*100)+"%":"0";}
+ $("g-pg").style.width=total?Math.min(100,done/total*100)+"%":"0";
+}
 function genAdd(arr,force){
  const box=$("g-logs");
  const near=box.scrollHeight-box.scrollTop-box.clientHeight<80;
@@ -1610,7 +1630,7 @@ $("go").onclick=async()=>{
  logQ=[];AUDIT.length=0;counts();
  $("s-conn").textContent=$("pw").value;$("s-rate").textContent="0";
  S.done=0;S.total=j.n;draw();resync();};
-$("stop").onclick=async()=>{elStop();await fetch("/api/chk/stop",{method:"POST"});};
+$("stop").onclick=async()=>{elFreezeNow();await fetch("/api/chk/stop",{method:"POST"});};
 $("clr").onclick=()=>{$("in").value="";setCount(0);$("cnt").style.color="var(--mut)";$("in").focus();};
 $("exp").onclick=()=>{const a=document.createElement("a");a.href="/api/chk/export?tag="+tab;
  a.download="chk_"+tab+".txt";a.click();};
@@ -1672,7 +1692,6 @@ connect();
 wake();
 </script>
 </body></html>"""
-
 # ================================================================ HTTP
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
