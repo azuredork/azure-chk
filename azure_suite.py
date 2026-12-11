@@ -9,6 +9,7 @@ azure_suite.py — AZURE CHK + GERADOR num unico painel
 - Pre-flight obrigatorio com cartao de sonda antes de cada execucao.
 - curl_cffi com fingerprint Chrome quando instalado; http.client como fallback.
 - Gerador sem duplicadas, 1 cartao por linha, botao COLAR no CHK.
+- Sessao por cookie: cada aba/navegador com estado e arquivos proprios.
 - Escuta em 0.0.0.0 quando existe a variavel PORT (hospedagem).
 """
 
@@ -20,6 +21,8 @@ import os
 import queue
 import random
 import re
+import secrets
+import shutil
 import ssl
 import threading
 import time
@@ -48,6 +51,8 @@ BRAND_RE = re.compile(r"hchk\.cards", re.I)
 BRAND_TO = "AZURE CHK"
 TAG_ORDER = ("#cvv", "#ccn", "#3ds")
 
+SID_RE = re.compile(r"[a-f0-9]{16}")
+
 EXISTS_REASONS = {
     "INSUFFICIENT_FUNDS", "INSUFFICIENT_FUND", "NOT_ENOUGH_FUNDS",
     "INCORRECT_CVV", "INVALID_CVV", "CVV_MISMATCH", "CVV_INCORRECT",
@@ -62,7 +67,7 @@ DEAD_REASONS = {
     "FRAUD_SUSPECTED", "BLOCKED_CARD", "CLOSED_CARD",
 }
 
-REASON_RE = re.compile(r"\[([A-Za-z][A-Za-z0-9_]*)\[?".replace("[?", "[?") if False else re.compile(r"\[([A-Za-z][A-Za-z0-9_]*)"))
+REASON_RE = re.compile(r"\[([A-Za-z][A-Za-z0-9_]*)")
 
 BAD_BODY = ("just a moment", "attention required", "cf-browser-verification",
             "cf_chl_opt", "enable javascript and cookies",
@@ -87,6 +92,8 @@ KEEP_AUDIT = 6000
 KEEP_GEN = 20000
 GEN_SEEN_MAX = 200000
 SAVE_CAP = 8192
+SESS_MAX = 300
+SESS_TTL = 21600
 
 DIG = "0123456789"
 RANDOM_TOKENS = {"", "random", "rand", "r", "aleatorio", "aleatório"}
@@ -94,31 +101,6 @@ NONE_TOKENS = {"none", "no", "sem", "-"}
 MAX_QTY = 20000
 BATCH = 150
 MAX_BIN = 16
-
-SUBS = []
-PERSIST_LOCK = threading.Lock()
-
-CHK_LOCK = threading.Lock()
-CHK_STOP = threading.Event()
-CHK_JOB = {"gen": 0}
-CHK_RUN = {"q": None, "gen": 0}
-CHK_CTL = {"target": START_T, "retries": RETRIES}
-CHK_STATE = {
-    "running": False, "total": 0, "done": 0, "alive": 0, "conns": START_T, "rate": 0.0,
-    "retries": 0, "t0": 0.0, "final_el": 0.0, "tls": "",
-    "stats": {"cvv": 0, "ccn": 0, "3ds": 0, "exist": 0, "dead": 0, "err": 0},
-    "results": {"cvv": [], "ccn": [], "3ds": [], "exist": [], "dead": [], "err": []},
-    "audit": [],
-}
-
-GEN_LOCK = threading.Lock()
-GEN_STOP = threading.Event()
-GEN_JOB = {"gen": 0}
-GEN_SEEN = set()
-GEN_STATE = {
-    "running": False, "total": 0, "done": 0, "lines": [],
-    "meta": {"bin": "", "faixa": "", "formato": 2, "cvv": ""},
-}
 
 CTX = ssl.create_default_context()
 
@@ -131,51 +113,11 @@ def _data_dir():
 
 DATA_DIR = _data_dir()
 
-def _pfile(name):
-    return os.path.join(DATA_DIR, name + ".txt")
-
-def ensure_dir():
+def ensure_dir(path):
     try:
-        os.makedirs(DATA_DIR, exist_ok=True)
+        os.makedirs(path, exist_ok=True)
     except OSError:
         pass
-
-def load_lines(name, limit=None):
-    try:
-        with open(_pfile(name), "r", encoding="utf-8", errors="replace") as f:
-            lines = [l.rstrip("\n") for l in f if l.strip()]
-    except (FileNotFoundError, OSError):
-        return []
-    return lines[-limit:] if limit else lines
-
-def append_line(name, line):
-    txt = (line or "").replace("\r", " ").replace("\n", " ").strip()
-    if not txt:
-        return
-    try:
-        with PERSIST_LOCK:
-            with open(_pfile(name), "a", encoding="utf-8") as f:
-                f.write(txt[:SAVE_CAP] + "\n")
-    except OSError:
-        pass
-
-def remove_file(name):
-    try:
-        with PERSIST_LOCK:
-            os.remove(_pfile(name))
-    except OSError:
-        pass
-
-def load_state():
-    ensure_dir()
-    for tag in CHK_TAGS:
-        lines = load_lines(tag, KEEP_CHK) if tag in LIVES else []
-        CHK_STATE["results"][tag] = lines
-        CHK_STATE["stats"][tag] = len(lines)
-    GEN_STATE["lines"] = load_lines("gen", KEEP_GEN)
-    GEN_SEEN.clear()
-    for l in GEN_STATE["lines"]:
-        GEN_SEEN.add(l)
 
 def _int(v, d):
     try:
@@ -186,27 +128,46 @@ def _int(v, d):
 def brand(txt):
     return BRAND_RE.sub(BRAND_TO, txt) if txt else txt
 
-def elapsed():
-    t0 = CHK_STATE["t0"]
-    if t0:
-        return round(time.time() - t0, 1)
-    return round(CHK_STATE.get("final_el", 0.0), 1)
-
 def transport():
     return "curl_cffi" if HAS_CFFI else "http.client"
 
-def broadcast(ns, ev):
-    ev["ns"] = ns
-    d = json.dumps(ev)
-    for s in list(SUBS):
-        if s.dead:
-            continue
-        try:
-            s.q.put_nowait(d)
-        except queue.Full:
-            pass
+def is_gateway(body):
+    if not body:
+        return False
+    low = body.lower()
+    for m in BAD_BODY:
+        if m in low:
+            return False
+    return True
 
-# ================================================================ CHK
+def reason_of(body):
+    """Motivo do gateway, lido do colchete. '[INSUFFICIENT_FUNDS $25.00]' -> INSUFFICIENT_FUNDS."""
+    m = REASON_RE.search(body or "")
+    return m.group(1).upper() if m else ""
+
+def judge(body, cc, status):
+    """Veredito so com assinatura do gateway: corpo comeca em '#' e ecoa o cartao."""
+    b = (body or "").strip()
+    if not b or status != 200:
+        return "err"
+    pan = cc.split("|", 1)[0]
+    if not b.startswith("#") or pan not in b:
+        return "err"
+
+    low = b.lower()
+    for m in TAG_ORDER:
+        if m in low:
+            return m[1:]
+
+    r = reason_of(b)
+    if r in EXISTS_REASONS:
+        return "exist"
+    if r in DEAD_REASONS:
+        return "dead"
+    if not r:
+        return "dead"
+    return "err"
+
 def normalize(raw):
     """Aceita lista por linha OU bloco colado junto; descola CVV grudado no cartao seguinte."""
     out, seen = [], set()
@@ -262,6 +223,128 @@ def normalize(raw):
         else:
             i += 1
     return out
+
+# ================================================================ SESSAO
+class Sess:
+    """Estado isolado de um cliente: buckets, fila, conexoes, arquivos e stream."""
+
+    def __init__(self, sid):
+        self.sid = sid
+        self.dir = os.path.join(DATA_DIR, sid)
+        self.lock = threading.Lock()
+        self.subs = []
+        self.touched = time.time()
+
+        self.stop = threading.Event()
+        self.job = {"gen": 0}
+        self.run = {"q": None, "gen": 0}
+        self.ctl = {"target": START_T, "retries": RETRIES}
+        self.state = {
+            "running": False, "total": 0, "done": 0, "alive": 0, "conns": START_T,
+            "rate": 0.0, "retries": 0, "t0": 0.0, "final_el": 0.0, "tls": "",
+            "stats": {t: 0 for t in CHK_TAGS},
+            "results": {t: [] for t in CHK_TAGS},
+            "audit": [],
+        }
+
+        self.gstop = threading.Event()
+        self.gjob = {"gen": 0}
+        self.gseen = set()
+        self.gstate = {
+            "running": False, "total": 0, "done": 0, "lines": [],
+            "meta": {"bin": "", "faixa": "", "formato": 2, "cvv": ""},
+        }
+
+        ensure_dir(self.dir)
+        self.load()
+
+    # ---- arquivos
+    def pfile(self, name):
+        return os.path.join(self.dir, name + ".txt")
+
+    def load(self):
+        for tag in CHK_TAGS:
+            lines = self.load_lines(tag, KEEP_CHK) if tag in LIVES else []
+            self.state["results"][tag] = lines
+            self.state["stats"][tag] = len(lines)
+        self.gstate["lines"] = self.load_lines("gen", KEEP_GEN)
+        self.gseen.clear()
+        for l in self.gstate["lines"]:
+            self.gseen.add(l)
+
+    def load_lines(self, name, limit=None):
+        try:
+            with open(self.pfile(name), "r", encoding="utf-8", errors="replace") as f:
+                lines = [l.rstrip("\n") for l in f if l.strip()]
+        except (FileNotFoundError, OSError):
+            return []
+        return lines[-limit:] if limit else lines
+
+    def append_line(self, name, line):
+        txt = (line or "").replace("\r", " ").replace("\n", " ").strip()
+        if not txt:
+            return
+        try:
+            with open(self.pfile(name), "a", encoding="utf-8") as f:
+                f.write(txt[:SAVE_CAP] + "\n")
+        except OSError:
+            pass
+
+    def remove_file(self, name):
+        try:
+            os.remove(self.pfile(name))
+        except OSError:
+            pass
+
+    def elapsed(self):
+        t0 = self.state["t0"]
+        if t0:
+            return round(time.time() - t0, 1)
+        return round(self.state.get("final_el", 0.0), 1)
+
+    def broadcast(self, ns, ev):
+        ev["ns"] = ns
+        d = json.dumps(ev)
+        for s in list(self.subs):
+            if s.dead:
+                continue
+            try:
+                s.q.put_nowait(d)
+            except queue.Full:
+                pass
+
+SESS_LOCK = threading.Lock()
+SESSIONS = {}
+
+def sess_get(sid):
+    with SESS_LOCK:
+        s = SESSIONS.get(sid)
+        if s is None:
+            if len(SESSIONS) >= SESS_MAX:
+                idle = [(k, v) for k, v in SESSIONS.items()
+                        if not v.state["running"] and not v.gstate["running"]]
+                idle.sort(key=lambda kv: kv[1].touched)
+                for k, _ in idle[:max(1, len(idle) // 4)]:
+                    SESSIONS.pop(k, None)
+            s = Sess(sid)
+            SESSIONS[sid] = s
+        s.touched = time.time()
+        return s
+
+def sess_gc():
+    while True:
+        time.sleep(600)
+        now = time.time()
+        mortos = []
+        with SESS_LOCK:
+            for k, v in list(SESSIONS.items()):
+                if v.state["running"] or v.gstate["running"]:
+                    continue
+                if now - v.touched > SESS_TTL:
+                    SESSIONS.pop(k, None)
+                    mortos.append(v.dir)
+        for d in mortos:
+            shutil.rmtree(d, ignore_errors=True)
 
 class Sub:
     __slots__ = ("q", "dead")
@@ -417,43 +500,6 @@ class Lane:
             return self._cffi(cc, t)
         return self._http(cc, t)
 
-def is_gateway(body):
-    if not body:
-        return False
-    low = body.lower()
-    for m in BAD_BODY:
-        if m in low:
-            return False
-    return True
-
-def reason_of(body):
-    """Motivo do gateway, lido do colchete. '[INSUFFICIENT_FUNDS $25.00]' -> INSUFFICIENT_FUNDS."""
-    m = REASON_RE.search(body or "")
-    return m.group(1).upper() if m else ""
-
-def judge(body, cc, status):
-    """Veredito so com assinatura do gateway: corpo comeca em '#' e ecoa o cartao."""
-    b = (body or "").strip()
-    if not b or status != 200:
-        return "err"
-    pan = cc.split("|", 1)[0]
-    if not b.startswith("#") or pan not in b:
-        return "err"
-
-    low = b.lower()
-    for m in TAG_ORDER:
-        if m in low:
-            return m[1:]
-
-    r = reason_of(b)
-    if r in EXISTS_REASONS:
-        return "exist"
-    if r in DEAD_REASONS:
-        return "dead"
-    if not r:
-        return "dead"
-    return "err"
-
 def preflight():
     """Testa o site com cartao de sonda. Sem resposta assinada, nao libera."""
     lane = Lane()
@@ -470,11 +516,13 @@ def preflight():
         lane.close()
     return False, motivo or "sem resposta"
 
-def chk_worker(q, gen, idx):
+# ================================================================ CHK
+def chk_worker(s, q, gen, idx):
     lane = Lane()
+    st = s.state
     try:
-        while not CHK_STOP.is_set() and gen == CHK_JOB["gen"]:
-            if idx >= CHK_CTL["target"]:
+        while not s.stop.is_set() and gen == s.job["gen"]:
+            if idx >= s.ctl["target"]:
                 return
             try:
                 cc = q.get_nowait()
@@ -488,14 +536,14 @@ def chk_worker(q, gen, idx):
                 status, ct, body, err = lane.fetch(cc)
                 ms = int((time.time() - t0) * 1000)
                 tag = judge(body, cc, status)
-                retries = CHK_CTL["retries"]
+                retries = s.ctl["retries"]
                 if tag != "err" or att > retries:
                     break
-                if CHK_STOP.is_set() or gen != CHK_JOB["gen"]:
+                if s.stop.is_set() or gen != s.job["gen"]:
                     break
                 time.sleep(0.12 * att)
 
-            if gen != CHK_JOB["gen"]:
+            if gen != s.job["gen"]:
                 return
 
             if tag == "err":
@@ -513,75 +561,75 @@ def chk_worker(q, gen, idx):
                    "ms": ms, "att": att,
                    "body": brand(body) or (err and f"<{err}>") or ""}
 
-            with CHK_LOCK:
-                if gen != CHK_JOB["gen"]:
+            with s.lock:
+                if gen != s.job["gen"]:
                     return
                 if tag in LIVES:
-                    append_line(tag, line)
-                CHK_STATE["done"] += 1
-                CHK_STATE["stats"][tag] += 1
-                CHK_STATE["results"][tag].append(line)
-                if len(CHK_STATE["results"][tag]) > KEEP_CHK:
-                    CHK_STATE["results"][tag] = CHK_STATE["results"][tag][-KEEP_CHK:]
-                CHK_STATE["audit"].append(rec)
-                if len(CHK_STATE["audit"]) > KEEP_AUDIT:
-                    CHK_STATE["audit"] = CHK_STATE["audit"][-KEEP_AUDIT:]
-                rec["i"] = CHK_STATE["done"]
-                snap = {"done": CHK_STATE["done"], "total": CHK_STATE["total"],
-                        "stats": dict(CHK_STATE["stats"]), "alive": CHK_STATE["alive"],
-                        "conns": CHK_CTL["target"]}
-            broadcast("chk", {"type": "result", "tag": tag, "line": line,
-                              "rec": dict(rec), **snap})
+                    s.append_line(tag, line)
+                st["done"] += 1
+                st["stats"][tag] += 1
+                st["results"][tag].append(line)
+                if len(st["results"][tag]) > KEEP_CHK:
+                    st["results"][tag] = st["results"][tag][-KEEP_CHK:]
+                st["audit"].append(rec)
+                if len(st["audit"]) > KEEP_AUDIT:
+                    st["audit"] = st["audit"][-KEEP_AUDIT:]
+                rec["i"] = st["done"]
+                snap = {"done": st["done"], "total": st["total"],
+                        "stats": dict(st["stats"]), "alive": st["alive"],
+                        "conns": s.ctl["target"]}
+            s.broadcast("chk", {"type": "result", "tag": tag, "line": line,
+                                "rec": dict(rec), **snap})
     finally:
         lane.close()
-        with CHK_LOCK:
-            CHK_STATE["alive"] = max(0, CHK_STATE["alive"] - 1)
+        with s.lock:
+            st["alive"] = max(0, st["alive"] - 1)
 
-def spawn_worker(q, gen, idx):
-    with CHK_LOCK:
-        CHK_STATE["alive"] += 1
+def spawn_worker(s, q, gen, idx):
+    with s.lock:
+        s.state["alive"] += 1
     try:
-        threading.Thread(target=chk_worker, args=(q, gen, idx), daemon=True).start()
+        threading.Thread(target=chk_worker, args=(s, q, gen, idx), daemon=True).start()
     except RuntimeError:
-        with CHK_LOCK:
-            CHK_STATE["alive"] = max(0, CHK_STATE["alive"] - 1)
+        with s.lock:
+            s.state["alive"] = max(0, s.state["alive"] - 1)
 
-def chk_watcher(q, gen, total):
+def chk_watcher(s, q, gen, total):
+    st = s.state
     last_done, last_t = 0, time.time()
-    while not CHK_STOP.is_set() and gen == CHK_JOB["gen"]:
-        with CHK_LOCK:
-            done = CHK_STATE["done"]
-            alive = CHK_STATE["alive"]
+    while not s.stop.is_set() and gen == s.job["gen"]:
+        with s.lock:
+            done = st["done"]
+            alive = st["alive"]
         if done >= total:
             break
         if alive == 0 and q.empty():
             break
         now = time.time()
         if now - last_t >= 1.0:
-            with CHK_LOCK:
-                CHK_STATE["rate"] = round((done - last_done) / (now - last_t), 1)
+            with s.lock:
+                st["rate"] = round((done - last_done) / (now - last_t), 1)
             last_done, last_t = done, now
-            broadcast("chk", {"type": "tick", "rate": CHK_STATE["rate"], "alive": alive,
-                              "cool": False, "conns": CHK_CTL["target"],
-                              "done": done, "total": total, "el": elapsed()})
+            s.broadcast("chk", {"type": "tick", "rate": st["rate"], "alive": alive,
+                                "cool": False, "conns": s.ctl["target"],
+                                "done": done, "total": total, "el": s.elapsed()})
         time.sleep(0.1)
 
-    with CHK_LOCK:
-        if gen != CHK_JOB["gen"]:
+    with s.lock:
+        if gen != s.job["gen"]:
             return
-        el = elapsed()
-        CHK_STATE["final_el"] = el
-        CHK_STATE["running"] = False
-        CHK_STATE["rate"] = round(CHK_STATE["done"] / el, 1) if el > 0.5 else 0.0
-        CHK_STATE["t0"] = 0.0
-        snap = {"done": CHK_STATE["done"], "total": CHK_STATE["total"],
-                "stats": dict(CHK_STATE["stats"]), "rate": CHK_STATE["rate"],
-                "el": el}
-    broadcast("chk", {"type": "done", **snap})
+        el = s.elapsed()
+        st["final_el"] = el
+        st["running"] = False
+        st["rate"] = round(st["done"] / el, 1) if el > 0.5 else 0.0
+        st["t0"] = 0.0
+        snap = {"done": st["done"], "total": st["total"],
+                "stats": dict(st["stats"]), "rate": st["rate"], "el": el}
+    s.broadcast("chk", {"type": "done", **snap})
 
-def chk_run_job(cards, workers):
+def chk_run_job(s, cards, workers):
     t0 = time.time()
-    while CHK_STATE["alive"] > 0 and time.time() - t0 < 5:
+    while s.state["alive"] > 0 and time.time() - t0 < 5:
         time.sleep(0.05)
 
     q = queue.Queue()
@@ -589,94 +637,93 @@ def chk_run_job(cards, workers):
         q.put(c)
 
     for t in EPHEMERAL:
-        remove_file(t)
+        s.remove_file(t)
 
-    CHK_STOP.clear()
-    with CHK_LOCK:
-        CHK_JOB["gen"] += 1
-        gen = CHK_JOB["gen"]
-        CHK_RUN["q"] = q
-        CHK_RUN["gen"] = gen
+    s.stop.clear()
+    with s.lock:
+        s.job["gen"] += 1
+        gen = s.job["gen"]
+        s.run["q"] = q
+        s.run["gen"] = gen
         for t in EPHEMERAL:
-            CHK_STATE["results"][t] = []
-        CHK_STATE.update(running=True, total=len(cards), done=0, alive=0, rate=0.0,
-                         retries=0, final_el=0.0)
-        CHK_STATE["t0"] = time.time()
-        CHK_STATE["stats"] = {t: len(CHK_STATE["results"].get(t, [])) for t in CHK_TAGS}
-        CHK_STATE["audit"] = []
-        CHK_CTL["target"] = workers
-        CHK_STATE["conns"] = workers
-    broadcast("chk", {"type": "clear", "tag": "dead"})
-    broadcast("chk", {"type": "clear", "tag": "err"})
-    broadcast("chk", {"type": "clear", "tag": "raw"})
-    broadcast("chk", {"type": "started", "total": len(cards)})
+            s.state["results"][t] = []
+        s.state.update(running=True, total=len(cards), done=0, alive=0, rate=0.0,
+                       retries=0, final_el=0.0)
+        s.state["t0"] = time.time()
+        s.state["stats"] = {t: len(s.state["results"].get(t, [])) for t in CHK_TAGS}
+        s.state["audit"] = []
+        s.ctl["target"] = workers
+        s.state["conns"] = workers
+    s.broadcast("chk", {"type": "clear", "tag": "dead"})
+    s.broadcast("chk", {"type": "clear", "tag": "err"})
+    s.broadcast("chk", {"type": "clear", "tag": "raw"})
+    s.broadcast("chk", {"type": "started", "total": len(cards)})
 
     for i in range(workers):
-        spawn_worker(q, gen, i)
+        spawn_worker(s, q, gen, i)
 
-    threading.Thread(target=chk_watcher, args=(q, gen, len(cards)), daemon=True).start()
+    threading.Thread(target=chk_watcher, args=(s, q, gen, len(cards)), daemon=True).start()
 
-def set_power(v):
+def set_power(s, v):
     v = max(1, min(HARD_MAX, _int(v, START_T)))
-    with CHK_LOCK:
-        old = CHK_CTL["target"]
-        CHK_CTL["target"] = v
-        CHK_STATE["conns"] = v
-        running = CHK_STATE["running"]
-        q = CHK_RUN["q"]
-        gen = CHK_RUN["gen"]
-    if running and q is not None and v > old and gen == CHK_JOB["gen"]:
+    with s.lock:
+        old = s.ctl["target"]
+        s.ctl["target"] = v
+        s.state["conns"] = v
+        running = s.state["running"]
+        q = s.run["q"]
+        gen = s.run["gen"]
+    if running and q is not None and v > old and gen == s.job["gen"]:
         for i in range(old, v):
-            spawn_worker(q, gen, i)
+            spawn_worker(s, q, gen, i)
 
-def set_retries(v):
-    with CHK_LOCK:
-        CHK_CTL["retries"] = max(0, min(8, _int(v, RETRIES)))
+def set_retries(s, v):
+    with s.lock:
+        s.ctl["retries"] = max(0, min(8, _int(v, RETRIES)))
 
-def chk_stop():
-    was = CHK_STATE["running"]
-    CHK_STOP.set()
-    with CHK_LOCK:
-        CHK_JOB["gen"] += 1
-        el = elapsed()
-        CHK_STATE["final_el"] = el
-        CHK_STATE["running"] = False
-        CHK_STATE["rate"] = round(CHK_STATE["done"] / el, 1) if el > 0.5 else 0.0
-        CHK_STATE["t0"] = 0.0
-        snap = {"done": CHK_STATE["done"], "total": CHK_STATE["total"],
-                "stats": dict(CHK_STATE["stats"]), "rate": CHK_STATE["rate"],
-                "el": el}
+def chk_stop(s):
+    was = s.state["running"]
+    s.stop.set()
+    with s.lock:
+        s.job["gen"] += 1
+        el = s.elapsed()
+        s.state["final_el"] = el
+        s.state["running"] = False
+        s.state["rate"] = round(s.state["done"] / el, 1) if el > 0.5 else 0.0
+        s.state["t0"] = 0.0
+        snap = {"done": s.state["done"], "total": s.state["total"],
+                "stats": dict(s.state["stats"]), "rate": s.state["rate"], "el": el}
     if was:
-        broadcast("chk", {"type": "done", **snap})
+        s.broadcast("chk", {"type": "done", **snap})
 
-def clear_tag(tag):
+def clear_tag(s, tag):
     if tag not in CHK_TAGS and tag != "raw":
         return
-    with CHK_LOCK:
+    with s.lock:
         if tag == "raw":
-            CHK_STATE["audit"] = []
+            s.state["audit"] = []
         else:
-            CHK_STATE["results"][tag] = []
-            CHK_STATE["stats"][tag] = 0
+            s.state["results"][tag] = []
+            s.state["stats"][tag] = 0
     if tag in LIVES:
-        remove_file(tag)
-    broadcast("chk", {"type": "clear", "tag": tag})
+        s.remove_file(tag)
+    s.broadcast("chk", {"type": "clear", "tag": tag})
 
-def chk_clear():
+def chk_clear(s):
     for t in EPHEMERAL:
-        clear_tag(t)
+        clear_tag(s, t)
 
-def chk_wipe():
-    chk_stop()
-    with CHK_LOCK:
+def chk_wipe(s):
+    chk_stop(s)
+    with s.lock:
         for t in CHK_TAGS:
-            CHK_STATE["results"][t] = []
-            CHK_STATE["stats"][t] = 0
-        CHK_STATE["audit"] = []
-        CHK_STATE.update(done=0, total=0, alive=0, rate=0.0, final_el=0.0)
+            s.state["results"][t] = []
+            s.state["stats"][t] = 0
+        s.state["audit"] = []
+        s.state.update(done=0, total=0, alive=0, rate=0.0, final_el=0.0)
     for t in CHK_TAGS:
-        remove_file(t)
-    broadcast("chk", {"type": "wipe"})
+        s.remove_file(t)
+    s.broadcast("chk", {"type": "wipe"})
 
 # ================================================================ GERADOR
 def digito_luhn(payload):
@@ -807,73 +854,74 @@ def build_card(cfg):
         linha += "|" + cfg["cvv_fixo"]
     return numero, linha
 
-def gen_poda():
-    if len(GEN_SEEN) > GEN_SEEN_MAX:
-        GEN_SEEN.clear()
-        for l in GEN_STATE["lines"][-KEEP_GEN:]:
-            GEN_SEEN.add(l)
+def gen_poda(s):
+    if len(s.gseen) > GEN_SEEN_MAX:
+        s.gseen.clear()
+        for l in s.gstate["lines"][-KEEP_GEN:]:
+            s.gseen.add(l)
 
-def gen_run_job(cfg):
+def gen_run_job(s, cfg):
     qty = cfg["qty"]
-    with GEN_LOCK:
-        GEN_JOB["gen"] += 1
-        GEN_STATE.update(running=True, total=qty, done=0, lines=[], meta=cfg["meta"])
-    GEN_STOP.clear()
+    gs = s.gstate
+    with s.lock:
+        s.gjob["gen"] += 1
+        gs.update(running=True, total=qty, done=0, lines=[], meta=cfg["meta"])
+    s.gstop.clear()
     erro = ""
     try:
         while True:
-            with GEN_LOCK:
-                faltam = qty - GEN_STATE["done"]
-            if faltam <= 0 or GEN_STOP.is_set():
+            with s.lock:
+                faltam = qty - gs["done"]
+            if faltam <= 0 or s.gstop.is_set():
                 break
             need = min(BATCH, faltam)
             lote, guarda = [], 0
             while len(lote) < need and guarda < need * 400:
                 guarda += 1
                 _, linha = build_card(cfg)
-                if linha in GEN_SEEN:
+                if linha in s.gseen:
                     continue
-                GEN_SEEN.add(linha)
+                s.gseen.add(linha)
                 lote.append(linha)
             if not lote:
                 for _ in range(need):
                     _, linha = build_card(cfg)
                     lote.append(linha)
-            gen_poda()
+            gen_poda(s)
             for linha in lote:
-                append_line("gen", linha)
-            with GEN_LOCK:
-                GEN_STATE["lines"].extend(lote)
-                if len(GEN_STATE["lines"]) > KEEP_GEN:
-                    GEN_STATE["lines"] = GEN_STATE["lines"][-KEEP_GEN:]
-                GEN_STATE["done"] = GEN_STATE["done"] + len(lote)
-                snap = {"done": GEN_STATE["done"], "total": GEN_STATE["total"]}
-            broadcast("gen", {"type": "batch", "lines": lote, **snap})
-            if GEN_STATE["done"] < qty:
+                s.append_line("gen", linha)
+            with s.lock:
+                gs["lines"].extend(lote)
+                if len(gs["lines"]) > KEEP_GEN:
+                    gs["lines"] = gs["lines"][-KEEP_GEN:]
+                gs["done"] = gs["done"] + len(lote)
+                snap = {"done": gs["done"], "total": gs["total"]}
+            s.broadcast("gen", {"type": "batch", "lines": lote, **snap})
+            if gs["done"] < qty:
                 time.sleep(0.012)
     except Exception as e:
         erro = f"{type(e).__name__}: {e}"[:200]
     finally:
-        with GEN_LOCK:
-            GEN_STATE["running"] = False
-            snap = {"done": GEN_STATE["done"], "total": GEN_STATE["total"]}
+        with s.lock:
+            gs["running"] = False
+            snap = {"done": gs["done"], "total": gs["total"]}
         if erro:
             snap["err"] = erro
-        broadcast("gen", {"type": "done", **snap})
+        s.broadcast("gen", {"type": "done", **snap})
 
-def gen_stop():
-    GEN_STOP.set()
-    with GEN_LOCK:
-        GEN_STATE["running"] = False
+def gen_stop(s):
+    s.gstop.set()
+    with s.lock:
+        s.gstate["running"] = False
 
-def gen_wipe():
-    gen_stop()
-    with GEN_LOCK:
-        GEN_STATE["lines"] = []
-        GEN_STATE["done"] = 0
-        GEN_STATE["total"] = 0
-    GEN_SEEN.clear()
-    remove_file("gen")
+def gen_wipe(s):
+    gen_stop(s)
+    with s.lock:
+        s.gstate["lines"] = []
+        s.gstate["done"] = 0
+        s.gstate["total"] = 0
+    s.gseen.clear()
+    s.remove_file("gen")
     # ================================================================ PAGINA
 PAGE = r"""<!doctype html>
 <html lang="pt-BR"><head><meta charset="utf-8">
@@ -1433,8 +1481,7 @@ $("paste").onclick=async()=>{
 function genStatus(c,t){$("g-st").className="status "+c;$("g-st").textContent=t;}
 function genPintar(done,total){
  $("g-done").textContent=done;$("g-total").textContent=total;
- $("g-pg").style.width=total?Math.min(100,done/total*100)+"%":"0";
-}
+ $("g-pg").style.width=total?Math.min(100,done/total*100)+"%":"0";}
 function genAdd(arr,force){
  const box=$("g-logs");
  const near=box.scrollHeight-box.scrollTop-box.clientHeight<80;
@@ -1699,6 +1746,33 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def _begin(self):
+        self._s = None
+        self._new_sid = ""
+        self._ck = False
+
+    def _sess(self):
+        if self._s is not None:
+            return self._s
+        sid = ""
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "sid" and SID_RE.fullmatch(v or ""):
+                sid = v
+                break
+        if not sid:
+            sid = secrets.token_hex(8)
+            self._new_sid = sid
+        self._s = sess_get(sid)
+        return self._s
+
+    def _cookie(self):
+        if self._new_sid and not self._ck:
+            self._ck = True
+            self.send_header("Set-Cookie",
+                             f"sid={self._new_sid}; Path=/; Max-Age=2592000; "
+                             f"SameSite=Lax; HttpOnly")
+
     def _send(self, code, body=b"", ctype="application/json", extra=None):
         if isinstance(body, str):
             body = body.encode("utf-8")
@@ -1708,6 +1782,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
+        self._cookie()
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -1727,39 +1802,43 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self):
+        self._begin()
         p = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(p.query)
         path = p.path
+        s = self._sess()
 
         if path in ("/", "/index.html"):
             return self._send(200, PAGE, "text/html; charset=utf-8")
 
         if path == "/api/stream":
-            return self._stream()
+            return self._stream(s)
 
         if path == "/api/chk/state":
-            with CHK_LOCK:
+            st = s.state
+            with s.lock:
                 return self._json({
-                    "running": CHK_STATE["running"], "total": CHK_STATE["total"],
-                    "done": CHK_STATE["done"], "alive": CHK_STATE["alive"],
-                    "rate": CHK_STATE["rate"], "stats": dict(CHK_STATE["stats"]),
-                    "results": {t: list(CHK_STATE["results"][t]) for t in CHK_TAGS},
-                    "audit": list(CHK_STATE["audit"]), "el": elapsed(),
+                    "running": st["running"], "total": st["total"],
+                    "done": st["done"], "alive": st["alive"],
+                    "rate": st["rate"], "stats": dict(st["stats"]),
+                    "results": {t: list(st["results"][t]) for t in CHK_TAGS},
+                    "audit": list(st["audit"]), "el": s.elapsed(),
                     "tls": transport(),
                 })
 
         if path == "/api/gen/state":
-            with GEN_LOCK:
-                return self._json({"running": GEN_STATE["running"],
-                                   "done": GEN_STATE["done"], "total": GEN_STATE["total"],
-                                   "lines": list(GEN_STATE["lines"]),
-                                   "meta": dict(GEN_STATE["meta"])})
+            gs = s.gstate
+            with s.lock:
+                return self._json({"running": gs["running"],
+                                   "done": gs["done"], "total": gs["total"],
+                                   "lines": list(gs["lines"]),
+                                   "meta": dict(gs["meta"])})
 
         if path == "/api/chk/export":
             tag = (qs.get("tag") or ["cvv"])[0]
             if tag == "raw":
-                with CHK_LOCK:
-                    recs = list(CHK_STATE["audit"])
+                with s.lock:
+                    recs = list(s.state["audit"])
                 out = []
                 for r in recs:
                     out.append(f'#{r["i"]} {r["cc"]} | HTTP {r["http"]} | {r["ct"]} | '
@@ -1768,28 +1847,29 @@ class Handler(BaseHTTPRequestHandler):
                     out.append("")
                 body = "\n".join(out)
             else:
-                with CHK_LOCK:
-                    body = "\n".join(CHK_STATE["results"].get(tag, []))
+                with s.lock:
+                    body = "\n".join(s.state["results"].get(tag, []))
             return self._send(200, body, "text/plain; charset=utf-8",
                               {"Content-Disposition": f'attachment; filename="chk_{tag}.txt"'})
 
         if path == "/api/gen/export":
-            with GEN_LOCK:
-                body = "\n".join(GEN_STATE["lines"])
+            with s.lock:
+                body = "\n".join(s.gstate["lines"])
             return self._send(200, body, "text/plain; charset=utf-8",
                               {"Content-Disposition": 'attachment; filename="gen.txt"'})
 
         return self._send(404, "not found", "text/plain; charset=utf-8")
 
-    def _stream(self):
+    def _stream(self, s):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "keep-alive")
         self.send_header("X-Accel-Buffering", "no")
+        self._cookie()
         self.end_headers()
         sub = Sub()
-        SUBS.append(sub)
+        s.subs.append(sub)
         try:
             while True:
                 try:
@@ -1804,14 +1884,16 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             sub.dead = True
             try:
-                SUBS.remove(sub)
+                s.subs.remove(sub)
             except ValueError:
                 pass
 
     def do_POST(self):
+        self._begin()
         p = urllib.parse.urlparse(self.path)
         path = p.path
         d = self._read_json()
+        s = self._sess()
 
         if path == "/api/chk/format":
             linhas = normalize(d.get("raw") or "")
@@ -1832,38 +1914,39 @@ class Handler(BaseHTTPRequestHandler):
                                    "msg": f"Site sem resposta real: {motivo}"})
 
             workers = max(1, min(HARD_MAX, _int(d.get("power"), START_T)))
-            set_retries(d.get("retries", RETRIES))
-            with CHK_LOCK:
-                CHK_STATE["tls"] = transport()
-                busy = CHK_STATE["running"]
+            set_retries(s, d.get("retries", RETRIES))
+            with s.lock:
+                s.state["tls"] = transport()
+                busy = s.state["running"]
             if busy:
-                chk_stop()
+                chk_stop(s)
                 time.sleep(0.15)
-            threading.Thread(target=chk_run_job, args=(cards, workers), daemon=True).start()
+            threading.Thread(target=chk_run_job, args=(s, cards, workers),
+                             daemon=True).start()
             return self._json({"ok": True, "n": len(cards), "tls": transport()})
 
         if path == "/api/chk/stop":
-            chk_stop()
+            chk_stop(s)
             return self._json({"ok": True})
 
         if path == "/api/chk/power":
-            set_power(d.get("v"))
+            set_power(s, d.get("v"))
             return self._json({"ok": True})
 
         if path == "/api/chk/retries":
-            set_retries(d.get("v"))
+            set_retries(s, d.get("v"))
             return self._json({"ok": True})
 
         if path == "/api/chk/clear_tag":
-            clear_tag(d.get("tag") or "")
+            clear_tag(s, d.get("tag") or "")
             return self._json({"ok": True})
 
         if path == "/api/chk/clear":
-            chk_clear()
+            chk_clear(s)
             return self._json({"ok": True})
 
         if path == "/api/chk/wipe":
-            chk_wipe()
+            chk_wipe(s)
             return self._json({"ok": True})
 
         if path == "/api/gen/start":
@@ -1871,15 +1954,15 @@ class Handler(BaseHTTPRequestHandler):
                 cfg = montar_cfg(d)
             except (ValueError, TypeError) as e:
                 return self._json({"ok": False, "msg": str(e)})
-            threading.Thread(target=gen_run_job, args=(cfg,), daemon=True).start()
+            threading.Thread(target=gen_run_job, args=(s, cfg), daemon=True).start()
             return self._json({"ok": True, "n": cfg["qty"]})
 
         if path == "/api/gen/stop":
-            gen_stop()
+            gen_stop(s)
             return self._json({"ok": True})
 
         if path == "/api/gen/wipe":
-            gen_wipe()
+            gen_wipe(s)
             return self._json({"ok": True})
 
         return self._json({"ok": False, "msg": "rota invalida"}, 404)
@@ -1892,7 +1975,9 @@ def main():
     ap.add_argument("--no-browser", action="store_true")
     args = ap.parse_args()
 
-    load_state()
+    ensure_dir(DATA_DIR)
+    threading.Thread(target=sess_gc, daemon=True).start()
+
     srv = ThreadingHTTPServer((args.bind, args.port), Handler)
     srv.daemon_threads = True
     url = f"http://127.0.0.1:{args.port}/"
